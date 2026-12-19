@@ -1,0 +1,8 @@
+fastapi
+uvicorn
+pydantic
+requests
+numpy
+pandas
+scipy
+quant-formulas-trading @ git+https://github.com/DipperPol/quant-formulas-trading.git
