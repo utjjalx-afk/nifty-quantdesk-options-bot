@@ -2,13 +2,66 @@
 NIFTY 50 QuantDesk + Option Strategy Radar Live Paper-Trading Dashboard (₹10,00,000 Capital)
 Runs on http://127.0.0.1:8642
 """
-from fastapi import FastAPI
-from fastapi.responses import HTMLResponse
+import os
+import json
+import hmac
+import hashlib
+import secrets
+from fastapi import FastAPI, Request, HTTPException, Depends
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel
 import nifty_engine as ne
 import nifty_auto_trader as nat
 
 app = FastAPI(title="NIFTY QuantDesk Bot (₹10L Paper Trading)")
+AUTH_PATH = os.path.join(os.path.dirname(__file__), "auth_config.json")
+COOKIE_NAME = "nifty_session"
+
+
+def _load_auth() -> dict:
+    cfg = {
+        "email": os.environ.get("NIFTY_AUTH_EMAIL", "utjjalx@gmail.com"),
+        "salt": os.environ.get("NIFTY_AUTH_SALT", ""),
+        "password_hash": os.environ.get("NIFTY_AUTH_HASH", ""),
+        "secret": os.environ.get("NIFTY_SESSION_SECRET", ""),
+    }
+    if os.path.exists(AUTH_PATH):
+        with open(AUTH_PATH, "r", encoding="utf-8") as f:
+            file_cfg = json.load(f)
+            for k in ("email", "salt", "password_hash", "secret"):
+                if not cfg[k] and file_cfg.get(k):
+                    cfg[k] = file_cfg[k]
+    if not cfg["secret"]:
+        cfg["secret"] = secrets.token_hex(32)
+    return cfg
+
+
+def _sign_token(email: str, secret: str) -> str:
+    sig = hmac.new(secret.encode(), email.encode(), hashlib.sha256).hexdigest()
+    return f"{email}|{sig}"
+
+
+def _verify_token(token: str | None) -> str | None:
+    if not token or "|" not in token:
+        return None
+    cfg = _load_auth()
+    email, sig = token.rsplit("|", 1)
+    expected = hmac.new(cfg["secret"].encode(), email.encode(), hashlib.sha256).hexdigest()
+    if hmac.compare_digest(sig, expected) and email.lower() == cfg.get("email", "").lower():
+        return email
+    return None
+
+
+def require_auth(request: Request):
+    user = _verify_token(request.cookies.get(COOKIE_NAME))
+    if not user:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    return user
+
+
+class LoginReq(BaseModel):
+    email: str
+    password: str
 
 
 class OpenReq(BaseModel):
@@ -39,23 +92,47 @@ def _startup():
     nat.start()
 
 
+@app.post("/api/auth/login")
+def api_login(req: LoginReq):
+    cfg = _load_auth()
+    env_pw = os.environ.get("NIFTY_AUTH_PASSWORD")
+    valid_email = hmac.compare_digest(req.email.strip().lower(), cfg.get("email", "").strip().lower())
+    if env_pw is not None:
+        valid_pw = hmac.compare_digest(req.password, env_pw)
+    else:
+        cand_hash = hashlib.sha256((cfg.get("salt", "") + req.password).encode()).hexdigest()
+        valid_pw = bool(cfg.get("password_hash")) and hmac.compare_digest(cand_hash, cfg["password_hash"])
+    if not (valid_email and valid_pw):
+        return JSONResponse({"ok": False, "msg": "Invalid email or password"}, status_code=401)
+    resp = JSONResponse({"ok": True})
+    resp.set_cookie(COOKIE_NAME, _sign_token(cfg["email"], cfg["secret"]), httponly=True, samesite="lax", max_age=86400 * 7)
+    return resp
+
+
+@app.post("/api/auth/logout")
+def api_logout():
+    resp = JSONResponse({"ok": True})
+    resp.delete_cookie(COOKIE_NAME)
+    return resp
+
+
 @app.get("/api/state")
-def api_state(tf: str | None = None, bot: str = "nifty_h1_intraday", expiry: str | None = None):
+def api_state(tf: str | None = None, bot: str = "nifty_h1_intraday", expiry: str | None = None, user: str = Depends(require_auth)):
     return ne.get_live_state(tf, bot_id=bot, expiry=expiry)
 
 
 @app.get("/api/auto/status")
-def api_auto_status():
+def api_auto_status(user: str = Depends(require_auth)):
     return nat.status()
 
 
 @app.post("/api/paper/open")
-def api_open(req: OpenReq):
+def api_open(req: OpenReq, user: str = Depends(require_auth)):
     return ne.open_paper_trade(req.lots, bot_id=req.bot_id, expiry=req.expiry)
 
 
 @app.post("/api/paper/set_expiry")
-def api_set_expiry(req: ExpReq):
+def api_set_expiry(req: ExpReq, user: str = Depends(require_auth)):
     j = ne.load_journal(req.bot_id)
     j["auto_expiry"] = req.expiry
     ne.save_journal(j, req.bot_id)
@@ -63,17 +140,17 @@ def api_set_expiry(req: ExpReq):
 
 
 @app.post("/api/paper/close")
-def api_close(req: CloseReq):
+def api_close(req: CloseReq, user: str = Depends(require_auth)):
     return ne.close_paper_trade(req.reason, req.notes, bot_id=req.bot_id)
 
 
 @app.post("/api/paper/set_capital")
-def api_set_cap(req: CapReq):
+def api_set_cap(req: CapReq, user: str = Depends(require_auth)):
     return ne.set_paper_capital(req.capital, req.reset_journal, bot_id=req.bot_id)
 
 
 @app.post("/api/paper/toggle_auto")
-def api_toggle_auto(bot: str = "nifty_h1_intraday"):
+def api_toggle_auto(bot: str = "nifty_h1_intraday", user: str = Depends(require_auth)):
     j = ne.load_journal(bot)
     j["auto_mode"] = not j.get("auto_mode", False)
     ne.save_journal(j, bot)
@@ -175,6 +252,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </select>
     <button class="btn btn-ghost" onclick="refresh()">Sync Live</button>
     <button class="btn btn-ghost" id="autoBtn" onclick="toggleAuto()">Auto-Paper: OFF</button>
+    <button class="btn btn-ghost" onclick="logout()" style="border-color:rgba(244,63,94,0.4);color:#fda4af;">Logout</button>
   </div>
 </div>
 
@@ -530,6 +608,7 @@ async function setCapital(reset){
   refresh();
 }
 async function toggleAuto(){ const bot = currentBot || 'nifty_h1_intraday'; await fetch('/api/paper/toggle_auto?bot=' + bot, {method:'POST'}); refresh(); }
+async function logout(){ await fetch('/api/auth/logout', {method:'POST'}); location.href='/login'; }
 
 refresh();
 setInterval(refresh, 30000);
@@ -538,6 +617,50 @@ setInterval(refresh, 30000);
 </html>"""
 
 
+LOGIN_PAGE = r"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"/><meta name="viewport" content="width=device-width,initial-scale=1.0"/>
+<title>NIFTY QuantDesk | Login</title>
+<style>
+  body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center;
+         background:radial-gradient(circle at top right,#0e1a36,#060913 60%); color:#e2e8f0; font-family:Inter,system-ui,sans-serif; }
+  .box { width:360px; background:#0f172a; border:1px solid #1e293b; border-radius:16px; padding:28px; box-shadow:0 20px 50px rgba(0,0,0,0.5); }
+  h2 { margin:0 0 6px; font-size:20px; background:linear-gradient(90deg,#10b981,#06b6d4); -webkit-background-clip:text; -webkit-text-fill-color:transparent; }
+  p { margin:0 0 20px; font-size:12px; color:#94a3b8; }
+  label { display:block; font-size:11px; color:#94a3b8; margin:12px 0 5px; text-transform:uppercase; }
+  input { width:100%; box-sizing:border-box; padding:10px 12px; border-radius:8px; border:1px solid #1e293b; background:#080d17; color:#e2e8f0; font-size:13px; }
+  button { width:100%; margin-top:20px; padding:11px; border-radius:8px; border:none; font-weight:700; cursor:pointer;
+           background:linear-gradient(90deg,#10b981,#06b6d4); color:#042f2e; font-size:13.5px; }
+  .err { color:#f43f5e; font-size:12px; margin-top:10px; display:none; }
+</style></head><body>
+<form class="box" onsubmit="doLogin(event)">
+  <h2>NIFTY QUANTDESK</h2>
+  <p>NSE Options Radar & ₹10L Paper Bot — Sign in</p>
+  <label>Email</label><input id="em" type="email" required placeholder="you@example.com"/>
+  <label>Password</label><input id="pw" type="password" required placeholder="••••••••"/>
+  <button type="submit">Sign In</button>
+  <div class="err" id="errMsg"></div>
+</form>
+<script>
+async function doLogin(e){
+  e.preventDefault();
+  const r = await fetch('/api/auth/login', {method:'POST', headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({email:document.getElementById('em').value, password:document.getElementById('pw').value})});
+  const j = await r.json();
+  if(j.ok){ location.href='/'; }
+  else { const el=document.getElementById('errMsg'); el.innerText=j.msg||'Login failed'; el.style.display='block'; }
+}
+</script></body></html>"""
+
+
+@app.get("/login", response_class=HTMLResponse)
+def login_page(request: Request):
+    if _verify_token(request.cookies.get(COOKIE_NAME)):
+        return RedirectResponse("/", status_code=302)
+    return LOGIN_PAGE
+
+
 @app.get("/", response_class=HTMLResponse)
-def home():
+def home(request: Request):
+    if not _verify_token(request.cookies.get(COOKIE_NAME)):
+        return RedirectResponse("/login", status_code=302)
     return HTML_PAGE

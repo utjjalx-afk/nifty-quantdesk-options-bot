@@ -94,17 +94,75 @@ def get_bot_cfg(bot_id: str = "nifty_h1_intraday") -> dict:
     return BOTS.get(bot_id, BOTS["nifty_h1_intraday"])
 
 
+def _pg_conn():
+    db_url = os.environ.get("DATABASE_URL", "").strip()
+    if not db_url:
+        return None
+    import psycopg2
+    conn = psycopg2.connect(db_url)
+    with conn.cursor() as cur:
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS nifty_journals (
+                bot_id TEXT PRIMARY KEY,
+                data JSONB NOT NULL,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+        """)
+    conn.commit()
+    return conn
+
+
+def storage_backend() -> str:
+    return "PostgreSQL" if os.environ.get("DATABASE_URL", "").strip() else "Local JSON"
+
+
 def load_journal(bot_id: str = "nifty_h1_intraday") -> dict:
     cfg = get_bot_cfg(bot_id)
+    default_j = {
+        "capital": 1000000.0,
+        "auto_mode": False,
+        "auto_lots": 0,
+        "auto_expiry": cfg.get("default_expiry", "AUTO"),
+        "open_pos": None,
+        "closed": [],
+    }
+    conn = _pg_conn()
+    if conn is not None:
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT data FROM nifty_journals WHERE bot_id = %s", (cfg["id"],))
+                row = cur.fetchone()
+                if row and row[0]:
+                    return row[0] if isinstance(row[0], dict) else json.loads(row[0])
+            return default_j
+        finally:
+            conn.close()
     p = os.path.join(BASE, cfg["journal_file"])
     if os.path.exists(p):
         with open(p, "r", encoding="utf-8") as f:
             return json.load(f)
-    return {"capital": 1000000.0, "auto_mode": False, "open_pos": None, "closed": []}
+    return default_j
 
 
 def save_journal(data: dict, bot_id: str = "nifty_h1_intraday"):
     cfg = get_bot_cfg(bot_id)
+    conn = _pg_conn()
+    if conn is not None:
+        try:
+            payload = json.dumps(data, default=str)
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO nifty_journals (bot_id, data, updated_at)
+                    VALUES (%s, %s::jsonb, NOW())
+                    ON CONFLICT (bot_id) DO UPDATE SET data = EXCLUDED.data, updated_at = NOW()
+                    """,
+                    (cfg["id"], payload),
+                )
+            conn.commit()
+            return
+        finally:
+            conn.close()
     p = os.path.join(BASE, cfg["journal_file"])
     with open(p, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2, default=str)
@@ -543,7 +601,7 @@ def get_live_state(interval: str | None = None, bot_id: str = "nifty_h1_intraday
     radar_clean = {k: v for k, v in radar.items() if k != "chain_grid"}
     return {
         "bot_id": cfg["id"], "bot_cfg": cfg, "bots_summary": get_bots_summary(), "tf": interval,
-        "feed_ok": True, "market_open": is_nse_market_open(), "latency_ms": latency_ms, "bot_working": True,
+        "storage": storage_backend(), "feed_ok": True, "market_open": is_nse_market_open(), "latency_ms": latency_ms, "bot_working": True,
         "spot": round(spot, 2), "vix_pct": round(vix * 100.0, 2), "live_iv_pct": round(live_iv * 100.0, 2),
         "lot_size": get_nse_nifty_lot(), "adx14": round(float(latest["adx14"]), 1), "er21": round(float(latest["er21"]), 2),
         "supertrend": int(latest["st"]), "bar_time": str(latest["timestamp"]),

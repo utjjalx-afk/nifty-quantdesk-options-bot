@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.log
+nifty_journal*.json
+auth_config.json
+.git/
+.env

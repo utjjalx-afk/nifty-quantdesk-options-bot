@@ -5,4 +5,5 @@ requests
 numpy
 pandas
 scipy
+psycopg2-binary
 quant-formulas-trading @ git+https://github.com/DipperPol/quant-formulas-trading.git
