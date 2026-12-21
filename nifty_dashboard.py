@@ -410,13 +410,15 @@ const ema200Series = chart.addLineSeries({ color:'#f59e0b', lineWidth:1.5 });
 
 function fmtInr(v){ return (v>=0?'+₹':'-₹') + Math.abs(v).toLocaleString('en-IN', {minimumFractionDigits:2, maximumFractionDigits:2}); }
 
-let currentBot = sessionStorage.getItem('nifty_bot') || '';
+function _ssGet(k){ try { return sessionStorage.getItem(k) || ''; } catch(e){ return ''; } }
+function _ssSet(k,v){ try { sessionStorage.setItem(k,v); } catch(e){} }
+let currentBot = _ssGet('nifty_bot');
 if(currentBot){ document.getElementById('botModal').style.display = 'none'; }
 
 function pickBot(bid, closeModal){
   currentBot = bid;
-  sessionStorage.setItem('nifty_bot', bid);
   if(closeModal){ document.getElementById('botModal').style.display = 'none'; }
+  _ssSet('nifty_bot', bid);
   document.getElementById('tfSel').value = (bid === 'nifty_h1_intraday') ? '1h' : '1d';
   document.getElementById('expSel').value = (bid === 'nifty_next_weekly') ? 'NEXT' : 'AUTO';
   document.getElementById('card_nifty_h1_intraday').classList.toggle('active', bid === 'nifty_h1_intraday');
@@ -432,8 +434,11 @@ async function refresh(){
   const tf = document.getElementById('tfSel').value;
   const exp = document.getElementById('expSel').value;
   try {
-    const res = await fetch(`/api/state?bot=${bot}&tf=${tf}&expiry=${encodeURIComponent(exp)}`, {cache:'no-store'});
+    const _ctrl = new AbortController();
+    const _tid = setTimeout(() => _ctrl.abort(), 20000);
+    const res = await fetch(`/api/state?bot=${bot}&tf=${tf}&expiry=${encodeURIComponent(exp)}`, {cache:'no-store', signal:_ctrl.signal});
     const d = await res.json();
+    clearTimeout(_tid);
     if(seq !== _reqSeq) return;  // stale response (bot/refreshed switched again) -> drop
     if(d.radar && d.radar.expiries && d.radar.expiries.length){
       const sel = document.getElementById('expSel');
@@ -547,9 +552,13 @@ async function refresh(){
       document.getElementById('openPosBox').innerHTML = `<b>OPEN:</b> ${op.strat}<br>${op.action}<br>Entry Spot: ₹${op.entry_spot} | Cost: ₹${op.total_est_cost} | Floating P&L: <b class="${op.unrealized_pnl>=0?'pos':'neg'}">${fmtInr(op.unrealized_pnl)}</b>`;
     } else { document.getElementById('openPosBox').innerText = 'No open paper position.'; }
 
-    candleSeries.setData(d.candles.map(c=>({time:c.time, open:c.open, high:c.high, low:c.low, close:c.close})));
-    ema50Series.setData(d.candles.map(c=>({time:c.time, value:c.ema50})));
-    ema200Series.setData(d.candles.map(c=>({time:c.time, value:c.ema200})));
+    const _csig = `${bot}:${d.candles.length}:${d.candles.length?d.candles[d.candles.length-1].time:0}:${(d.closed||[]).length}:${d.open_pos?d.open_pos.entry_ts:''}`;
+    if(window._chartSig !== _csig){
+      candleSeries.setData(d.candles.map(c=>({time:c.time, open:c.open, high:c.high, low:c.low, close:c.close})));
+      ema50Series.setData(d.candles.map(c=>({time:c.time, value:c.ema50})));
+      ema200Series.setData(d.candles.map(c=>({time:c.time, value:c.ema200})));
+      window._chartSig = _csig;
+    }
 
     if(window._entryLine){ try{ candleSeries.removePriceLine(window._entryLine); }catch(e){} window._entryLine = null; }
     if(d.open_pos && d.open_pos.entry_spot){
@@ -584,7 +593,7 @@ async function refresh(){
       <tr><td>${t.entry_ts}</td><td>${t.exit_ts}</td><td>${t.strat}</td><td>${t.action}</td>
       <td>₹${t.entry_spot} -> ₹${t.exit_spot}</td><td>${t.reason}</td>
       <td class="${t.pnl>=0?'pos':'neg'}">${fmtInr(t.pnl)}</td></tr>`).join('');
-  } catch (e) { document.getElementById('liveTxt').innerText = 'DATA ERROR'; }
+  } catch (e) { if(seq === _reqSeq){ document.getElementById('liveTxt').innerText = 'DATA ERROR (retrying)'; } }
 }
 
 async function openTrade(){
