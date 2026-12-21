@@ -624,6 +624,54 @@ def compute_quantdesk_nifty(df: pd.DataFrame, spot: float, iv: float, open_pos: 
     }
 
 
+_TICK_ANCHOR: dict = {}
+
+
+def _fetch_spot_live_uncached() -> float:
+    r = requests.get("https://query1.finance.yahoo.com/v8/finance/chart/%5ENSEI",
+                     params={"range": "1d", "interval": "1m"}, headers=YUA, timeout=8)
+    r.raise_for_status()
+    res = r.json()["chart"]["result"][0]
+    md = res.get("meta") or {}
+    px = md.get("regularMarketPrice")
+    if px is None:
+        closes = [c for c in res["indicators"]["quote"][0]["close"] if c is not None]
+        px = closes[-1] if closes else 0.0
+    return float(px)
+
+
+def fetch_spot_live() -> float:
+    return _ttl_cached(("spot_live",), 2.0, _fetch_spot_live_uncached)
+
+
+def fast_tick(bot_id: str = "nifty_h1_intraday") -> dict:
+    """Live ticker mark: anchor from last full state + delta*spot move (cheap, ~ms)."""
+    cfg = get_bot_cfg(bot_id)
+    journal = load_journal(cfg["id"])
+    capital = float(journal.get("capital", 1000000.0))
+    realized = sum(t.get("pnl", 0.0) for t in journal.get("closed", []))
+    op = journal.get("open_pos")
+    now_ist = datetime.now(IST).replace(tzinfo=None)
+    out = {"bot_id": cfg["id"], "ts": now_ist.strftime("%H:%M:%S")}
+    try:
+        spot_live = fetch_spot_live()
+    except Exception:
+        spot_live = None
+    out["spot"] = round(spot_live, 2) if spot_live else None
+    if not op:
+        out.update({"open": False, "unrealized_pnl": 0.0, "equity": round(capital + realized, 2)})
+        return out
+    a = _TICK_ANCHOR.get(cfg["id"])
+    if a and spot_live:
+        dS = spot_live - a["spot"]
+        unreal = a["unreal"] + a["delta"] * dS + 0.5 * a["gamma"] * dS * dS
+    else:
+        unreal = float(op.get("unrealized_pnl") or 0.0)
+    out.update({"open": True, "unrealized_pnl": round(unreal, 2),
+                "equity": round(capital + realized + unreal, 2)})
+    return out
+
+
 def warm_caches() -> None:
     """Force-refresh the shared candles/radar caches so API + UI always answer from memory."""
     c1 = _fetch_nifty_candles_uncached("1h")
@@ -689,6 +737,15 @@ def get_live_state(interval: str | None = None, bot_id: str = "nifty_h1_intraday
     capital = float(journal.get("capital", 1000000.0))
     equity = capital + realized + unrealized
     qd = compute_quantdesk_nifty(df, spot, live_iv, open_pos, now_ts, interval)
+    try:
+        if open_pos:
+            _TICK_ANCHOR[cfg["id"]] = {"spot": spot, "unreal": float(open_pos.get("unrealized_pnl") or 0.0),
+                                        "delta": float(qd["portfolio_greeks"]["delta"]),
+                                        "gamma": float(qd["portfolio_greeks"]["gamma"])}
+        else:
+            _TICK_ANCHOR.pop(cfg["id"], None)
+    except Exception:
+        pass
     market_view = compute_market_view(df, spot, radar)
     tail = df.tail(600)
     candles = [

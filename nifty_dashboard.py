@@ -146,6 +146,11 @@ def api_state(tf: str | None = None, bot: str = "nifty_h1_intraday", expiry: str
     return ne.get_live_state(tf, bot_id=bot, expiry=expiry)
 
 
+@app.get("/api/tick")
+def api_tick(bot: str = "nifty_h1_intraday", user: str = Depends(require_auth)):
+    return ne.fast_tick(bot)
+
+
 @app.get("/api/auto/status")
 def api_auto_status(user: str = Depends(require_auth)):
     return nat.status()
@@ -315,7 +320,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <div class="kpi"><div class="lbl">NIFTY Spot (^NSEI)</div><div class="val" id="kSpot">--</div><div style="font-size:11px;color:var(--muted);margin-top:2px;" id="kLotSub">Lot: 65</div></div>
   <div class="kpi"><div class="lbl">NSE ATM IV / India VIX</div><div class="val" id="kIV">--</div></div>
   <div class="kpi"><div class="lbl">Paper Equity (₹10L Cap)</div><div class="val" id="kEq">₹10,00,000</div><div style="font-size:11px;color:var(--muted);margin-top:2px;" id="kCapSub">Capital: ₹10,00,000</div></div>
-  <div class="kpi"><div class="lbl">Floating P&L (Net Cost)</div><div class="val" id="kUnr">₹0.00</div><div style="font-size:11px;color:var(--muted);margin-top:2px;" id="kFeeSub">Est Cost: ₹0.00</div></div>
+  <div class="kpi"><div class="lbl">Floating P&L (Net Cost) <span id="tickLive" style="color:#10b981;font-size:10px;">● LIVE</span></div><div class="val" id="kUnr">₹0.00</div><div style="font-size:11px;color:var(--muted);margin-top:2px;" id="kFeeSub">Est Cost: ₹0.00</div></div>
   <div class="kpi"><div class="lbl">Realized P&L (Net)</div><div class="val" id="kReal">₹0.00</div><div style="font-size:11px;color:var(--muted);margin-top:2px;" id="kPaidSub">Fees Paid: ₹0.00</div></div>
 </div>
 
@@ -579,7 +584,7 @@ async function refresh(){
 
     if(d.open_pos){
       const op = d.open_pos;
-      document.getElementById('openPosBox').innerHTML = `<b>OPEN:</b> ${op.strat}<br>${op.action}<br>Entry Spot: ₹${op.entry_spot} | Cost: ₹${op.total_est_cost} | Floating P&L: <b class="${op.unrealized_pnl>=0?'pos':'neg'}">${fmtInr(op.unrealized_pnl)}</b>`;
+      document.getElementById('openPosBox').innerHTML = `<b>OPEN:</b> ${op.strat}<br>${op.action}<br>Entry Spot: ₹${op.entry_spot} | Cost: ₹${op.total_est_cost} | Floating P&L: <b id="opUnr" class="${op.unrealized_pnl>=0?'pos':'neg'}">${fmtInr(op.unrealized_pnl)}</b>`;
     } else { document.getElementById('openPosBox').innerText = 'No open paper position.'; }
 
     const _csig = `${bot}:${d.candles.length}:${d.candles.length?d.candles[d.candles.length-1].time:0}:${(d.closed||[]).length}:${d.open_pos?d.open_pos.entry_ts:''}`;
@@ -658,6 +663,27 @@ async function logout(){ await fetch('/api/auth/logout', {method:'POST'}); locat
 
 refresh();
 setInterval(refresh, 30000);
+
+async function pollTick(){
+  if(document.hidden) return;
+  const bot = currentBot || 'nifty_h1_intraday';
+  const seq = _reqSeq;
+  try {
+    const r = await fetch(`/api/tick?bot=${bot}`, {cache:'no-store'});
+    if(!r.ok) return;
+    const t = await r.json();
+    if(t.bot_id !== bot || seq !== _reqSeq) return;
+    const ku = document.getElementById('kUnr');
+    if(ku){ ku.innerText = fmtInr(t.unrealized_pnl); ku.className = 'val ' + (t.unrealized_pnl>=0?'pos':'neg'); }
+    if(t.equity) document.getElementById('kEq').innerText = '₹' + Math.round(t.equity).toLocaleString('en-IN');
+    if(t.spot) document.getElementById('kSpot').innerText = '₹' + t.spot.toLocaleString('en-IN');
+    const opU = document.getElementById('opUnr');
+    if(opU){ opU.innerText = fmtInr(t.unrealized_pnl); opU.className = (t.unrealized_pnl>=0?'pos':'neg'); }
+    const tl = document.getElementById('tickLive');
+    if(tl){ tl.innerText = '● LIVE ' + t.ts; tl.style.color = (t.unrealized_pnl>=0?'#10b981':'#f43f5e'); }
+  } catch(e) {}
+}
+setInterval(pollTick, 1000);
 </script>
 </body>
 </html>"""
