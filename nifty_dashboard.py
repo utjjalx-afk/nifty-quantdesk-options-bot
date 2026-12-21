@@ -437,8 +437,10 @@ async function refresh(){
     const _ctrl = new AbortController();
     const _tid = setTimeout(() => _ctrl.abort(), 20000);
     const res = await fetch(`/api/state?bot=${bot}&tf=${tf}&expiry=${encodeURIComponent(exp)}`, {cache:'no-store', signal:_ctrl.signal});
-    const d = await res.json();
     clearTimeout(_tid);
+    if(res.status === 401){ location.href = '/login'; return; }
+    if(!res.ok) throw new Error('HTTP ' + res.status);
+    const d = await res.json();
     if(seq !== _reqSeq) return;  // stale response (bot/refreshed switched again) -> drop
     if(d.radar && d.radar.expiries && d.radar.expiries.length){
       const sel = document.getElementById('expSel');
@@ -593,7 +595,7 @@ async function refresh(){
       <tr><td>${t.entry_ts}</td><td>${t.exit_ts}</td><td>${t.strat}</td><td>${t.action}</td>
       <td>₹${t.entry_spot} -> ₹${t.exit_spot}</td><td>${t.reason}</td>
       <td class="${t.pnl>=0?'pos':'neg'}">${fmtInr(t.pnl)}</td></tr>`).join('');
-  } catch (e) { if(seq === _reqSeq){ document.getElementById('liveTxt').innerText = 'DATA ERROR (retrying)'; } }
+  } catch (e) { if(seq === _reqSeq){ document.getElementById('liveTxt').innerText = 'RECONNECTING…'; setTimeout(refresh, 3000); } }
 }
 
 async function openTrade(){
@@ -666,15 +668,18 @@ async function doLogin(e){
 </script></body></html>"""
 
 
+_NOCACHE = {"Cache-Control": "no-store, no-cache, must-revalidate", "Pragma": "no-cache"}
+
+
 @app.get("/login", response_class=HTMLResponse)
 def login_page(request: Request):
     if _verify_token(request.cookies.get(COOKIE_NAME)):
         return RedirectResponse("/", status_code=302)
-    return LOGIN_PAGE
+    return HTMLResponse(LOGIN_PAGE, headers=_NOCACHE)
 
 
 @app.get("/", response_class=HTMLResponse)
 def home(request: Request):
     if not _verify_token(request.cookies.get(COOKIE_NAME)):
         return RedirectResponse("/login", status_code=302)
-    return HTML_PAGE
+    return HTMLResponse(HTML_PAGE, headers=_NOCACHE)

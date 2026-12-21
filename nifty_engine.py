@@ -275,7 +275,12 @@ def _ttl_cached(key, ttl: float, fn):
     hit = _TTL_CACHE.get(key)
     if hit is not None and (now - hit[0]) < ttl:
         return hit[1]
-    val = fn()
+    try:
+        val = fn()
+    except Exception:
+        if hit is not None:
+            return hit[1]          # stale-while-error: keep serving last good data
+        raise
     _TTL_CACHE[key] = (now, val)
     return val
 
