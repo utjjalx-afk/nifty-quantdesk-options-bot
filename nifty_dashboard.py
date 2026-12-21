@@ -89,9 +89,32 @@ class CloseReq(BaseModel):
     bot_id: str = "nifty_h1_intraday"
 
 
+_LWC_JS = os.path.join(os.path.dirname(__file__), "static", "lightweight-charts.standalone.production.js")
+
+
+@app.get("/static/lwc.js")
+def lwc_js():
+    from fastapi.responses import FileResponse
+    return FileResponse(_LWC_JS, media_type="application/javascript",
+                        headers={"Cache-Control": "public, max-age=31536000, immutable"})
+
+
+def _warm_loop():
+    """Keep the NSE/Yahoo caches hot so /api/state answers from memory (~ms)."""
+    import time as _t
+    while True:
+        try:
+            ne.warm_caches()
+        except Exception:
+            pass
+        _t.sleep(15)
+
+
 @app.on_event("startup")
 def _startup():
     nat.start()
+    import threading as _th
+    _th.Thread(target=_warm_loop, daemon=True).start()
 
 
 @app.post("/api/auth/login")
@@ -165,7 +188,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>NIFTY QuantDesk Bot | ₹10L Paper Trading & Option Radar</title>
-<script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
+<script src="/static/lwc.js"></script>
 <style>
   :root { --bg:#060913; --card:#0f172a; --border:#1e293b; --text:#e2e8f0; --muted:#94a3b8; --cyan:#06b6d4; --green:#10b981; --red:#f43f5e; --amber:#f59e0b; --indigo:#6366f1; }
   * { box-sizing:border-box; margin:0; padding:0; }
@@ -399,14 +422,19 @@ HTML_PAGE = r"""<!DOCTYPE html>
 </div>
 
 <script>
-const chart = LightweightCharts.createChart(document.getElementById('chart'), {
-  layout: { background:{color:'#0b1220'}, textColor:'#94a3b8' },
-  grid: { vertLines:{color:'#1e293b'}, horzLines:{color:'#1e293b'} },
-  timeScale: { timeVisible:true, borderColor:'#334155' }, rightPriceScale: { borderColor:'#334155' }
-});
-const candleSeries = chart.addCandlestickSeries({ upColor:'#10b981', downColor:'#f43f5e', borderVisible:false, wickUpColor:'#10b981', wickDownColor:'#f43f5e' });
-const ema50Series = chart.addLineSeries({ color:'#3b82f6', lineWidth:1.5 });
-const ema200Series = chart.addLineSeries({ color:'#f59e0b', lineWidth:1.5 });
+let chart = null, candleSeries = null, ema50Series = null, ema200Series = null;
+try {
+  if (window.LightweightCharts) {
+    chart = LightweightCharts.createChart(document.getElementById('chart'), {
+      layout: { background:{color:'#0b1220'}, textColor:'#94a3b8' },
+      grid: { vertLines:{color:'#1e293b'}, horzLines:{color:'#1e293b'} },
+      timeScale: { timeVisible:true, borderColor:'#334155' }, rightPriceScale: { borderColor:'#334155' }
+    });
+    candleSeries = chart.addCandlestickSeries({ upColor:'#10b981', downColor:'#f43f5e', borderVisible:false, wickUpColor:'#10b981', wickDownColor:'#f43f5e' });
+    ema50Series = chart.addLineSeries({ color:'#3b82f6', lineWidth:1.5 });
+    ema200Series = chart.addLineSeries({ color:'#f59e0b', lineWidth:1.5 });
+  }
+} catch (e) { candleSeries = null; }
 
 function fmtInr(v){ return (v>=0?'+₹':'-₹') + Math.abs(v).toLocaleString('en-IN', {minimumFractionDigits:2, maximumFractionDigits:2}); }
 
@@ -556,15 +584,17 @@ async function refresh(){
 
     const _csig = `${bot}:${d.candles.length}:${d.candles.length?d.candles[d.candles.length-1].time:0}:${(d.closed||[]).length}:${d.open_pos?d.open_pos.entry_ts:''}`;
     if(window._chartSig !== _csig){
-      candleSeries.setData(d.candles.map(c=>({time:c.time, open:c.open, high:c.high, low:c.low, close:c.close})));
-      ema50Series.setData(d.candles.map(c=>({time:c.time, value:c.ema50})));
-      ema200Series.setData(d.candles.map(c=>({time:c.time, value:c.ema200})));
+      if(candleSeries){
+        candleSeries.setData(d.candles.map(c=>({time:c.time, open:c.open, high:c.high, low:c.low, close:c.close})));
+        ema50Series.setData(d.candles.map(c=>({time:c.time, value:c.ema50})));
+        ema200Series.setData(d.candles.map(c=>({time:c.time, value:c.ema200})));
+      }
       window._chartSig = _csig;
     }
 
-    if(window._entryLine){ try{ candleSeries.removePriceLine(window._entryLine); }catch(e){} window._entryLine = null; }
+    if(window._entryLine){ try{ if(candleSeries) candleSeries.removePriceLine(window._entryLine); }catch(e){} window._entryLine = null; }
     if(d.open_pos && d.open_pos.entry_spot){
-      window._entryLine = candleSeries.createPriceLine({ price:Number(d.open_pos.entry_spot), color:'#06b6d4', lineWidth:1, lineStyle:2, axisLabelVisible:true, title:'ENTRY ' + d.open_pos.strat });
+      if(candleSeries) window._entryLine = candleSeries.createPriceLine({ price:Number(d.open_pos.entry_spot), color:'#06b6d4', lineWidth:1, lineStyle:2, axisLabelVisible:true, title:'ENTRY ' + d.open_pos.strat });
     }
     const snapTs = (tsStr) => {
       if(!tsStr || !d.candles.length) return null;
@@ -590,7 +620,7 @@ async function refresh(){
       if(tOp){ markers.push({ time:tOp, position:'belowBar', color:'#06b6d4', shape:'arrowUp', text:'OPEN ' + (d.open_pos.strat||'').slice(0,8) }); }
     }
     markers.sort((a,b) => a.time - b.time);
-    candleSeries.setMarkers(markers);
+    if(candleSeries) candleSeries.setMarkers(markers);
     document.getElementById('journalBody').innerHTML = d.closed.map(t=>`
       <tr><td>${t.entry_ts}</td><td>${t.exit_ts}</td><td>${t.strat}</td><td>${t.action}</td>
       <td>₹${t.entry_spot} -> ₹${t.exit_spot}</td><td>${t.reason}</td>

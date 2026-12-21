@@ -269,11 +269,11 @@ def _add_indicators(df: pd.DataFrame) -> pd.DataFrame:
 _TTL_CACHE: dict = {}
 
 
-def _ttl_cached(key, ttl: float, fn):
+def _ttl_cached(key, ttl: float, fn, force: bool = False):
     """Small in-process TTL cache: one NSE/Yahoo round trip serves all 3 bots + UI polls."""
     now = time.time()
     hit = _TTL_CACHE.get(key)
-    if hit is not None and (now - hit[0]) < ttl:
+    if not force and hit is not None and (now - hit[0]) < ttl:
         return hit[1]
     try:
         val = fn()
@@ -624,6 +624,32 @@ def compute_quantdesk_nifty(df: pd.DataFrame, spot: float, iv: float, open_pos: 
     }
 
 
+def warm_caches() -> None:
+    """Force-refresh the shared candles/radar caches so API + UI always answer from memory."""
+    c1 = _fetch_nifty_candles_uncached("1h")
+    _TTL_CACHE[("candles", "1h")] = (time.time(), c1)
+    c2 = _fetch_nifty_candles_uncached("1d")
+    _TTL_CACHE[("candles", "1d")] = (time.time(), c2)
+    df, vix = c1
+    spot = float(df.iloc[-1]["close"])
+    exps = {"AUTO", "NEXT", "MONTHLY"}
+    for bid in BOTS:
+        try:
+            j = load_journal(bid)
+            op = j.get("open_pos") or {}
+            lb = op.get("expiry_label")
+            if lb:
+                exps.add(lb)
+        except Exception:
+            pass
+    for e in exps:
+        try:
+            r = _fetch_nse_chain_radar_uncached(spot, vix, e)
+            _TTL_CACHE[("radar", str(e))] = (time.time(), r)
+        except Exception:
+            pass
+
+
 def get_live_state(interval: str | None = None, bot_id: str = "nifty_h1_intraday", expiry: str | None = None) -> dict:
     cfg = get_bot_cfg(bot_id)
     interval = interval or cfg["tf"]
@@ -664,7 +690,7 @@ def get_live_state(interval: str | None = None, bot_id: str = "nifty_h1_intraday
     equity = capital + realized + unrealized
     qd = compute_quantdesk_nifty(df, spot, live_iv, open_pos, now_ts, interval)
     market_view = compute_market_view(df, spot, radar)
-    tail = df.tail(1000)
+    tail = df.tail(600)
     candles = [
         {"time": int(pd.Timestamp(t).timestamp()), "open": float(o), "high": float(h),
          "low": float(lo), "close": float(c), "ema50": round(float(e50), 2), "ema200": round(float(e200), 2)}
