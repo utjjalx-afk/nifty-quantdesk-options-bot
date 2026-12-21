@@ -94,7 +94,38 @@ def get_bot_cfg(bot_id: str = "nifty_h1_intraday") -> dict:
     return BOTS.get(bot_id, BOTS["nifty_h1_intraday"])
 
 
+_PG_POOL = None
+
+
+def _pg_pool():
+    """Thread-safe psycopg2 pool (lazy init, table created once)."""
+    global _PG_POOL
+    db_url = os.environ.get("DATABASE_URL", "").strip()
+    if not db_url:
+        return None
+    if _PG_POOL is None:
+        from psycopg2.pool import ThreadedConnectionPool
+        _PG_POOL = ThreadedConnectionPool(1, 10, db_url)
+        conn = _PG_POOL.getconn()
+        ok = False
+        try:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS nifty_journals (
+                        bot_id TEXT PRIMARY KEY,
+                        data JSONB NOT NULL,
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    )
+                """)
+            conn.commit()
+            ok = True
+        finally:
+            _PG_POOL.putconn(conn, close=not ok)
+    return _PG_POOL
+
+
 def _pg_conn():
+    """Kept for compatibility - opens a plain connection (not pooled)."""
     db_url = os.environ.get("DATABASE_URL", "").strip()
     if not db_url:
         return None
@@ -126,17 +157,20 @@ def load_journal(bot_id: str = "nifty_h1_intraday") -> dict:
         "open_pos": None,
         "closed": [],
     }
-    conn = _pg_conn()
-    if conn is not None:
+    pool = _pg_pool()
+    if pool is not None:
+        conn = pool.getconn()
+        ok = False
         try:
             with conn.cursor() as cur:
                 cur.execute("SELECT data FROM nifty_journals WHERE bot_id = %s", (cfg["id"],))
                 row = cur.fetchone()
-                if row and row[0]:
-                    return row[0] if isinstance(row[0], dict) else json.loads(row[0])
+            ok = True
+            if row and row[0]:
+                return row[0] if isinstance(row[0], dict) else json.loads(row[0])
             return default_j
         finally:
-            conn.close()
+            pool.putconn(conn, close=not ok)
     p = os.path.join(BASE, cfg["journal_file"])
     if os.path.exists(p):
         with open(p, "r", encoding="utf-8") as f:
@@ -146,8 +180,10 @@ def load_journal(bot_id: str = "nifty_h1_intraday") -> dict:
 
 def save_journal(data: dict, bot_id: str = "nifty_h1_intraday"):
     cfg = get_bot_cfg(bot_id)
-    conn = _pg_conn()
-    if conn is not None:
+    pool = _pg_pool()
+    if pool is not None:
+        conn = pool.getconn()
+        ok = False
         try:
             payload = json.dumps(data, default=str)
             with conn.cursor() as cur:
@@ -160,9 +196,10 @@ def save_journal(data: dict, bot_id: str = "nifty_h1_intraday"):
                     (cfg["id"], payload),
                 )
             conn.commit()
+            ok = True
             return
         finally:
-            conn.close()
+            pool.putconn(conn, close=not ok)
     p = os.path.join(BASE, cfg["journal_file"])
     with open(p, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2, default=str)
@@ -187,6 +224,7 @@ def get_bots_summary() -> list[dict]:
             "capital": round(cap, 2),
             "equity": round(cap + realized + unr, 2),
             "realized_pnl": round(realized, 2),
+            "unrealized_pnl": round(unr, 2),
             "auto_mode": bool(j.get("auto_mode", False)),
             "open_strat": op.get("strat") if op else None,
             "closed_count": len(closed),
@@ -228,7 +266,21 @@ def _add_indicators(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def fetch_nifty_candles(interval: str = "1h") -> tuple[pd.DataFrame, float]:
+_TTL_CACHE: dict = {}
+
+
+def _ttl_cached(key, ttl: float, fn):
+    """Small in-process TTL cache: one NSE/Yahoo round trip serves all 3 bots + UI polls."""
+    now = time.time()
+    hit = _TTL_CACHE.get(key)
+    if hit is not None and (now - hit[0]) < ttl:
+        return hit[1]
+    val = fn()
+    _TTL_CACHE[key] = (now, val)
+    return val
+
+
+def _fetch_nifty_candles_uncached(interval: str = "1h") -> tuple[pd.DataFrame, float]:
     rng = "730d" if interval == "1h" else "5y"
     r = requests.get(
         "https://query1.finance.yahoo.com/v8/finance/chart/%5ENSEI",
@@ -263,6 +315,11 @@ def fetch_nifty_candles(interval: str = "1h") -> tuple[pd.DataFrame, float]:
     return _add_indicators(df), vix_val
 
 
+def fetch_nifty_candles(interval: str = "1h") -> tuple[pd.DataFrame, float]:
+    ttl = 20.0 if interval in ("5m", "15m", "1h") else 45.0
+    return _ttl_cached(("candles", interval), ttl, lambda: _fetch_nifty_candles_uncached(interval))
+
+
 def _resolve_expiry(exps: list[str], choice: str | None) -> str | None:
     if not exps:
         return None
@@ -286,7 +343,7 @@ def _resolve_expiry(exps: list[str], choice: str | None) -> str | None:
     return choice if choice in exps else exps[0]
 
 
-def fetch_nse_chain_radar(spot: float, vix: float, expiry: str | None = None) -> dict:
+def _fetch_nse_chain_radar_uncached(spot: float, vix: float, expiry: str | None = None) -> dict:
     """Fetch live NSE NIFTY Option Chain PCR, Put/Call Walls, ATM IV, Expiries, and near-ATM OI bars."""
     out = {"pcr": None, "put_wall": None, "call_wall": None, "atm_iv_pct": round(vix * 100.0, 2),
            "expiry": None, "expiries": [], "dte": 7, "oi_near_atm": [], "chain_grid": {}}
@@ -522,6 +579,11 @@ def compute_nifty_lots(legs_unit: list[dict], equity: float, lot_size: int, risk
     return min(max(int((equity * risk_pct) // max_loss_lot), 1), 6)
 
 
+def fetch_nse_chain_radar(spot: float, vix: float, expiry: str | None = None) -> dict:
+    return _ttl_cached(("radar", str(expiry or "AUTO")), 15.0,
+                       lambda: _fetch_nse_chain_radar_uncached(spot, vix, expiry))
+
+
 def price_legs(legs: list[dict], spot: float, iv: float, now_ts: datetime, grid: dict) -> float:
     total = 0.0
     for leg in legs:
@@ -584,6 +646,10 @@ def get_live_state(interval: str | None = None, bot_id: str = "nifty_h1_intraday
         open_pos["unrealized_pnl"] = round(cur_val - entry_val - entry_fees - est_exit_fees, 2)
         open_pos["spot_now"] = round(spot, 2)
         open_pos["iv_now"] = round(live_iv * 100.0, 2)
+        try:
+            save_journal(journal, cfg["id"])
+        except Exception:
+            pass
 
     closed = journal.get("closed", [])
     realized = sum(t.get("pnl", 0.0) for t in closed)
@@ -593,10 +659,13 @@ def get_live_state(interval: str | None = None, bot_id: str = "nifty_h1_intraday
     equity = capital + realized + unrealized
     qd = compute_quantdesk_nifty(df, spot, live_iv, open_pos, now_ts, interval)
     market_view = compute_market_view(df, spot, radar)
+    tail = df.tail(1000)
     candles = [
-        {"time": int(pd.Timestamp(r["timestamp"]).timestamp()), "open": float(r["open"]), "high": float(r["high"]),
-         "low": float(r["low"]), "close": float(r["close"]), "ema50": round(float(r["ema50"]), 2), "ema200": round(float(r["ema200"]), 2)}
-        for _, r in df.tail(1000).iterrows()
+        {"time": int(pd.Timestamp(t).timestamp()), "open": float(o), "high": float(h),
+         "low": float(lo), "close": float(c), "ema50": round(float(e50), 2), "ema200": round(float(e200), 2)}
+        for t, o, h, lo, c, e50, e200 in zip(
+            tail["timestamp"], tail["open"], tail["high"], tail["low"],
+            tail["close"], tail["ema50"], tail["ema200"])
     ]
     radar_clean = {k: v for k, v in radar.items() if k != "chain_grid"}
     return {

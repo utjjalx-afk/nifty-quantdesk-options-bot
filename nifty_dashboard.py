@@ -14,6 +14,8 @@ import nifty_engine as ne
 import nifty_auto_trader as nat
 
 app = FastAPI(title="NIFTY QuantDesk Bot (₹10L Paper Trading)")
+from fastapi.middleware.gzip import GZipMiddleware
+app.add_middleware(GZipMiddleware, minimum_size=1024)
 AUTH_PATH = os.path.join(os.path.dirname(__file__), "auth_config.json")
 COOKIE_NAME = "nifty_session"
 
@@ -423,13 +425,16 @@ function pickBot(bid, closeModal){
   refresh();
 }
 
+let _reqSeq = 0;
 async function refresh(){
+  const seq = ++_reqSeq;
   const bot = currentBot || 'nifty_h1_intraday';
   const tf = document.getElementById('tfSel').value;
   const exp = document.getElementById('expSel').value;
   try {
-    const res = await fetch(`/api/state?bot=${bot}&tf=${tf}&expiry=${encodeURIComponent(exp)}`);
+    const res = await fetch(`/api/state?bot=${bot}&tf=${tf}&expiry=${encodeURIComponent(exp)}`, {cache:'no-store'});
     const d = await res.json();
+    if(seq !== _reqSeq) return;  // stale response (bot/refreshed switched again) -> drop
     if(d.radar && d.radar.expiries && d.radar.expiries.length){
       const sel = document.getElementById('expSel');
       const cur = sel.value;
@@ -445,7 +450,7 @@ async function refresh(){
         const stEl = document.getElementById('bstat_' + b.id);
         const subEl = document.getElementById('bsub_' + b.id);
         if(stEl){ stEl.innerText = (b.auto_mode ? 'AUTO: ON' : 'AUTO: OFF') + (b.open_strat ? ' • OPEN' : ''); }
-        if(subEl){ subEl.innerText = `${b.journal_file} | Eq: ₹${b.equity.toLocaleString('en-IN')} | Trades: ${b.closed_count}`; }
+        if(subEl){ const fl = (b.unrealized_pnl && Math.abs(b.unrealized_pnl)>=0.005) ? ` | Float: ${fmtInr(b.unrealized_pnl)}` : ''; subEl.innerText = `${b.journal_file} | Eq: ₹${b.equity.toLocaleString('en-IN')} | Trades: ${b.closed_count}${fl}`; }
       });
     }
     document.getElementById('liveTxt').innerText = `DATA LIVE (${d.latency_ms}ms)`;
