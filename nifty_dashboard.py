@@ -146,6 +146,11 @@ def api_state(tf: str | None = None, bot: str = "nifty_h1_intraday", expiry: str
     return ne.get_live_state(tf, bot_id=bot, expiry=expiry)
 
 
+@app.get("/api/chart")
+def api_chart(tf: str = "1h", bot: str = "nifty_h1_intraday", user: str = Depends(require_auth)):
+    return ne.get_chart(tf)
+
+
 @app.get("/api/tick")
 def api_tick(bot: str = "nifty_h1_intraday", user: str = Depends(require_auth)):
     return ne.fast_tick(bot)
@@ -387,7 +392,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <div class="card">
     <div class="card-hd">
       <span>NIFTY 50 Live Price Action (EMA50 Blue / EMA200 Amber)</span>
-      <span style="font-size:11.5px;color:var(--cyan)" id="kMetrics">ADX: -- | ER: -- | ST: --</span>
+      <span style="display:flex;gap:6px;align-items:center;">
+        <select id="chartTf" onchange="loadChart()" title="Chart timeframe" style="width:64px;padding:4px 6px;font-size:11.5px">
+          <option value="5m">5m</option><option value="15m">15m</option><option value="30m">30m</option>
+          <option value="1h" selected>1h</option><option value="1d">1d</option>
+        </select>
+        <span style="font-size:11.5px;color:var(--cyan)" id="kMetrics">ADX: -- | ER: -- | ST: --</span>
+      </span>
     </div>
     <div id="chart" style="height:360px;"></div>
   </div>
@@ -453,6 +464,8 @@ function pickBot(bid, closeModal){
   if(closeModal){ document.getElementById('botModal').style.display = 'none'; }
   _ssSet('nifty_bot', bid);
   document.getElementById('tfSel').value = (bid === 'nifty_h1_intraday') ? '1h' : '1d';
+  const _ctf = document.getElementById('chartTf'); if(_ctf){ _ctf.value = (bid === 'nifty_h1_intraday') ? '1h' : '1d'; }
+  window._chartTfManual = null;
   document.getElementById('expSel').value = (bid === 'nifty_next_weekly') ? 'NEXT' : 'AUTO';
   document.getElementById('card_nifty_h1_intraday').classList.toggle('active', bid === 'nifty_h1_intraday');
   document.getElementById('card_nifty_1d_positional').classList.toggle('active', bid === 'nifty_1d_positional');
@@ -589,7 +602,7 @@ async function refresh(){
 
     const _lc = d.candles.length ? d.candles[d.candles.length-1] : null;
     const _csig = `${bot}:${d.candles.length}:${_lc?_lc.time:0}:${_lc?Math.round(_lc.close*100):0}:${(d.closed||[]).length}:${d.open_pos?d.open_pos.entry_ts:''}`;
-    if(window._chartSig !== _csig){
+    if(window._chartSig !== _csig && (!window._chartTfManual || window._chartTfManual === d.tf)){
       if(candleSeries){
         candleSeries.setData(d.candles.map(c=>({time:c.time, open:c.open, high:c.high, low:c.low, close:c.close})));
         ema50Series.setData(d.candles.map(c=>({time:c.time, value:c.ema50})));
@@ -666,6 +679,26 @@ async function logout(){ await fetch('/api/auth/logout', {method:'POST'}); locat
 
 refresh();
 setInterval(refresh, 30000);
+
+async function loadChart(){
+  const sel = document.getElementById('chartTf');
+  const tf = sel ? sel.value : '1h';
+  const bot = currentBot || 'nifty_h1_intraday';
+  try {
+    const r = await fetch(`/api/chart?tf=${tf}&bot=${bot}`, {cache:'no-store'});
+    if(!r.ok) return;
+    const d = await r.json();
+    if(!candleSeries) return;
+    candleSeries.setData(d.candles.map(c=>({time:c.time, open:c.open, high:c.high, low:c.low, close:c.close})));
+    ema50Series.setData(d.candles.map(c=>({time:c.time, value:c.ema50})));
+    ema200Series.setData(d.candles.map(c=>({time:c.time, value:c.ema200})));
+    const lc = d.candles.length ? d.candles[d.candles.length-1] : null;
+    window._lastCandle = lc ? {time:lc.time, open:lc.open, high:lc.high, low:lc.low, close:lc.close} : null;
+    window._tickSpot = lc ? lc.close : null;
+    window._chartSig = null;
+    window._chartTfManual = tf;
+  } catch(e) {}
+}
 
 async function pollTick(){
   if(document.hidden) return;

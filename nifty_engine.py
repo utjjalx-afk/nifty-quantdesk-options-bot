@@ -285,11 +285,16 @@ def _ttl_cached(key, ttl: float, fn, force: bool = False):
     return val
 
 
+def _candles_args(interval: str) -> tuple[str, str]:
+    return {"5m": ("60d", "5m"), "15m": ("60d", "15m"), "30m": ("60d", "30m"),
+            "1h": ("730d", "1h"), "1d": ("5y", "1d")}.get(interval, ("730d", "1h"))
+
+
 def _fetch_nifty_candles_uncached(interval: str = "1h") -> tuple[pd.DataFrame, float]:
-    rng = "730d" if interval == "1h" else "5y"
+    rng, yint = _candles_args(interval)
     r = requests.get(
         "https://query1.finance.yahoo.com/v8/finance/chart/%5ENSEI",
-        params={"range": rng, "interval": interval},
+        params={"range": rng, "interval": yint},
         headers=YUA,
         timeout=15,
     )
@@ -321,7 +326,7 @@ def _fetch_nifty_candles_uncached(interval: str = "1h") -> tuple[pd.DataFrame, f
 
 
 def fetch_nifty_candles(interval: str = "1h") -> tuple[pd.DataFrame, float]:
-    ttl = 20.0 if interval in ("5m", "15m", "1h") else 45.0
+    ttl = 20.0 if interval in ("5m", "15m", "30m", "1h") else 45.0
     return _ttl_cached(("candles", interval), ttl, lambda: _fetch_nifty_candles_uncached(interval))
 
 
@@ -600,7 +605,7 @@ def price_legs(legs: list[dict], spot: float, iv: float, now_ts: datetime, grid:
 
 
 def compute_quantdesk_nifty(df: pd.DataFrame, spot: float, iv: float, open_pos: dict | None, now_ts: datetime, tf: str) -> dict:
-    bars_yr = 252 * 7 if tf == "1h" else 252
+    bars_yr = {"5m": 252 * 75, "15m": 252 * 25, "30m": 252 * 13, "1h": 252 * 7}.get(tf, 252)
     w = df.tail(30)
     pk = float(qd_vol.parkinson_vol(w["high"].values, w["low"].values, periods=bars_yr))
     gk = float(qd_vol.garman_klass_vol(w["open"].values, w["high"].values, w["low"].values, w["close"].values, periods=bars_yr))
@@ -696,6 +701,21 @@ def warm_caches() -> None:
             _TTL_CACHE[("radar", str(e))] = (time.time(), r)
         except Exception:
             pass
+
+
+def get_chart(tf: str = "1h") -> dict:
+    """Chart-only candles for any supported timeframe (does not affect bot decision)."""
+    tf = tf if tf in ("5m", "15m", "30m", "1h", "1d") else "1h"
+    df, vix = fetch_nifty_candles(tf)
+    tail = df.tail(600)
+    candles = [
+        {"time": int(pd.Timestamp(t).timestamp()), "open": float(o), "high": float(h),
+         "low": float(lo), "close": float(c), "ema50": round(float(e50), 2), "ema200": round(float(e200), 2)}
+        for t, o, h, lo, c, e50, e200 in zip(
+            tail["timestamp"], tail["open"], tail["high"], tail["low"],
+            tail["close"], tail["ema50"], tail["ema200"])
+    ]
+    return {"tf": tf, "candles": candles, "spot": round(float(df.iloc[-1]["close"]), 2)}
 
 
 def get_live_state(interval: str | None = None, bot_id: str = "nifty_h1_intraday", expiry: str | None = None) -> dict:
