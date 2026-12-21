@@ -587,12 +587,15 @@ async function refresh(){
       document.getElementById('openPosBox').innerHTML = `<b>OPEN:</b> ${op.strat}<br>${op.action}<br>Entry Spot: ₹${op.entry_spot} | Cost: ₹${op.total_est_cost} | Floating P&L: <b id="opUnr" class="${op.unrealized_pnl>=0?'pos':'neg'}">${fmtInr(op.unrealized_pnl)}</b>`;
     } else { document.getElementById('openPosBox').innerText = 'No open paper position.'; }
 
-    const _csig = `${bot}:${d.candles.length}:${d.candles.length?d.candles[d.candles.length-1].time:0}:${(d.closed||[]).length}:${d.open_pos?d.open_pos.entry_ts:''}`;
+    const _lc = d.candles.length ? d.candles[d.candles.length-1] : null;
+    const _csig = `${bot}:${d.candles.length}:${_lc?_lc.time:0}:${_lc?Math.round(_lc.close*100):0}:${(d.closed||[]).length}:${d.open_pos?d.open_pos.entry_ts:''}`;
     if(window._chartSig !== _csig){
       if(candleSeries){
         candleSeries.setData(d.candles.map(c=>({time:c.time, open:c.open, high:c.high, low:c.low, close:c.close})));
         ema50Series.setData(d.candles.map(c=>({time:c.time, value:c.ema50})));
         ema200Series.setData(d.candles.map(c=>({time:c.time, value:c.ema200})));
+        window._lastCandle = _lc ? {time:_lc.time, open:_lc.open, high:_lc.high, low:_lc.low, close:_lc.close} : null;
+        window._tickSpot = _lc ? _lc.close : null;
       }
       window._chartSig = _csig;
     }
@@ -681,6 +684,12 @@ async function pollTick(){
     if(opU){ opU.innerText = fmtInr(t.unrealized_pnl); opU.className = (t.unrealized_pnl>=0?'pos':'neg'); }
     const tl = document.getElementById('tickLive');
     if(tl){ tl.innerText = '● LIVE ' + t.ts; tl.style.color = (t.unrealized_pnl>=0?'#10b981':'#f43f5e'); }
+    if(candleSeries && window._lastCandle && t.spot && t.spot !== window._tickSpot){
+      window._tickSpot = t.spot;
+      const c = window._lastCandle;
+      c.high = Math.max(c.high, t.spot); c.low = Math.min(c.low, t.spot); c.close = t.spot;
+      try { candleSeries.update({time:c.time, open:c.open, high:c.high, low:c.low, close:c.close}); } catch(e) {}
+    }
   } catch(e) {}
 }
 setInterval(pollTick, 1000);
